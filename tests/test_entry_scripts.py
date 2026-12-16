@@ -117,6 +117,8 @@ def test_successful_run_prints_absolute_report_path(tmp_path, monkeypatch, capsy
         "compute_stats_summary": lambda nd: {"hit_ratio": None},
         "analyse_security": lambda nd: {"findings": []},
         "generate_recommendations": lambda *a: [],
+        "analyse_versions": lambda nd: [],
+        "analyse_persistence": lambda nd: [],
         "analyse_hotkeys": lambda nd: [],
         "build_html_report": lambda *a: "<html></html>",
     }

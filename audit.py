@@ -36,7 +36,7 @@ import re
 import sys
 import time
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import redis
 from dotenv import load_dotenv
@@ -63,6 +63,13 @@ SLOWLOG_ENTRIES  = int(os.getenv("SLOWLOG_MAX_ENTRIES", "25"))
 SCAN_MEMORY_SAMPLES = int(os.getenv("SCAN_MEMORY_SAMPLES", "5"))
 # Warn when a single source IP holds more than this many connections (pool misconfig).
 CONN_PER_IP_WARN = int(os.getenv("CONN_PER_IP_WARN", "200"))
+# Persistence / snapshot thresholds (docs/specs/persistence-snapshots.md).
+FORK_WARN_MS = int(os.getenv("FORK_WARN_MS", "100"))        # fork() blocks the main thread this long
+FORK_HIGH_MS = int(os.getenv("FORK_HIGH_MS", "500"))
+MEM_HEADROOM_WARN_PCT = int(os.getenv("MEM_HEADROOM_WARN_PCT", "60"))   # % of RAM used/capped
+SNAPSHOT_MIN_INTERVAL_S = int(os.getenv("SNAPSHOT_MIN_INTERVAL_S", "300"))
+EOL_WARN_DAYS = int(os.getenv("EOL_WARN_DAYS", "180"))      # warn this many days before a version's end of life
+GIB = 1024 ** 3
 
 # LOCAL DOCKER ONLY — maps internal Docker bridge IPs back to 127.0.0.1:port
 # so MOVED redirects work from the Mac host. Set REDIS_DOCKER_REMAP=false for production.
@@ -92,7 +99,7 @@ READONLY_ACL_COMMANDS = [
     "+CLUSTER|SHARDS", "+CLUSTER|KEYSLOT", "+CLUSTER|MYID",
     "+SCAN", "+TYPE", "+TTL", "+OBJECT|ENCODING", "+OBJECT|IDLETIME",
     "+ACL|LIST", "+ACL|USERS", "+ACL|CAT", "+ACL|LOG",
-    "+LATENCY|LATEST", "+LATENCY|HISTORY",
+    "+LATENCY|LATEST", "+LATENCY|HISTORY", "+LATENCY|DOCTOR",
     "+PING", "+READONLY", "+COMMAND",
 ]
 
@@ -250,6 +257,9 @@ def collect_config(r: redis.Redis) -> dict:
         "appendonly", "save",
         "tls-port", "aclfile",
         "latency-monitor-threshold",
+        # snapshot / fork / AOF behaviour (Persistence & Snapshots section)
+        "stop-writes-on-bgsave-error", "appendfsync", "no-appendfsync-on-rewrite",
+        "repl-backlog-size", "repl-diskless-sync", "disable-thp",
     ]
     result = {}
     for key in keys:
@@ -301,6 +311,62 @@ def collect_latency(r: redis.Redis) -> list:
         ]
     except (redis.exceptions.ResponseError, redis.exceptions.NoPermissionError):
         return []
+
+
+def collect_latency_doctor(r: redis.Redis, latest: list):
+    """
+    Redis's own analysis of the recorded latency events (LATENCY DOCTOR), kept verbatim.
+    Returns {"text": str}; {"error": "no-permission" | "unavailable" | "monitor-disabled"};
+    or None when there is nothing to analyse (no events in LATENCY LATEST: no command is sent).
+    """
+    if not latest:
+        return None
+    try:
+        text = r.execute_command("LATENCY DOCTOR")
+    except redis.exceptions.NoPermissionError:
+        return {"error": "no-permission"}        # audit user predates the +LATENCY|DOCTOR grant
+    except redis.exceptions.ResponseError:
+        return {"error": "unavailable"}
+    if not isinstance(text, str) or not text.strip():
+        return None
+    if "Latency monitoring is disabled" in text:
+        return {"error": "monitor-disabled"}
+    return {"text": text}
+
+
+LATENCY_HISTORY_KEEP = 10  # most recent entries kept per event
+
+
+def is_snapshot_event(event) -> bool:
+    """LATENCY events caused by fork / AOF / RDB work (`fork`, `aof-*`, `rdb-*`)."""
+    name = event.decode() if isinstance(event, bytes) else str(event)
+    return name == "fork" or name.startswith(("aof-", "rdb-"))
+
+
+def collect_latency_history(r: redis.Redis, latest: list) -> dict:
+    """
+    LATENCY HISTORY for the fork / AOF / RDB events present in LATENCY LATEST, as
+    {event: [(unix_ts, ms), ...]}. Empty when the latency monitor is off (nothing in LATEST),
+    so no extra command is issued in that case.
+    """
+    history = {}
+    for item in latest or []:
+        event = item.get("event")
+        if not is_snapshot_event(event):
+            continue
+        try:
+            raw = r.execute_command("LATENCY HISTORY", event)
+        except (redis.exceptions.ResponseError, redis.exceptions.NoPermissionError):
+            continue
+        entries = []
+        for pair in raw or []:
+            try:
+                entries.append((int(pair[0]), int(pair[1])))
+            except (TypeError, ValueError, IndexError):
+                continue
+        if entries:
+            history[event] = entries[-LATENCY_HISTORY_KEEP:]
+    return history
 
 
 HOTKEYS_MIN_VERSION = (8, 6)  # HOTKEYS command introduced in Redis 8.6
@@ -991,6 +1057,297 @@ def analyse_hotkeys(all_node_data: list) -> list:
 
 
 # ---------------------------------------------------------------------------
+# 7b. Persistence & snapshots (fork latency, COW, failures, AOF fsync, resyncs)
+# ---------------------------------------------------------------------------
+
+_SEV_RANK = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
+COW_RATIO_WARN = 0.25   # observed copy-on-write >= 25 % of the dataset
+FORK_PER_GB_MIN_RSS = 256 * 1024 ** 2   # below this RSS, ms/GB is noise and not shown
+
+
+def parse_save_rules(save) -> list:
+    """'3600 1 300 100' -> [(3600, 1), (300, 100)]; '', '""', 'N/A' or malformed -> []."""
+    parts = str(save or "").replace('"', "").split()
+    rules = []
+    for i in range(0, len(parts) - 1, 2):
+        try:
+            rules.append((int(parts[i]), int(parts[i + 1])))
+        except ValueError:
+            return []
+    return rules
+
+
+def _num(d: dict, key: str):
+    """A numeric INFO field, or None when absent / not a number (older servers lack some)."""
+    v = d.get(key)
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _int_cfg(cfg: dict, key: str):
+    try:
+        return int(cfg.get(key))
+    except (TypeError, ValueError):
+        return None
+
+
+def persistence_summary(nd: dict) -> dict:
+    """Derived snapshot / fork / AOF values for one node; None where the server doesn't expose them."""
+    info, cfg = nd.get("info", {}), nd.get("config", {})
+    rules = parse_save_rules(cfg.get("save"))
+
+    aof_info = _num(info, "aof_enabled")
+    aof_on = bool(aof_info) if aof_info is not None else str(cfg.get("appendonly", "")).lower() == "yes"
+
+    fork_usec = _num(info, "latest_fork_usec")
+    fork_ms = fork_usec / 1000 if fork_usec else None          # 0 = no fork yet
+    rss = _num(info, "used_memory_rss")
+    # ms/GB is only meaningful once page-table copying dominates the fixed fork overhead.
+    fork_per_gb = fork_ms / (rss / GIB) if fork_ms and rss and rss >= FORK_PER_GB_MIN_RSS else None
+
+    used, total = _num(info, "used_memory"), _num(info, "total_system_memory")
+    maxmem = _int_cfg(cfg, "maxmemory")
+    basis = maxmem if maxmem else used                          # maxmemory 0 -> what is in use
+    mem_pct = basis / total * 100 if basis and total else None
+
+    cows = [v for v in (_num(info, "rdb_last_cow_size"), _num(info, "aof_last_cow_size"),
+                        _num(info, "current_cow_peak")) if v is not None]
+    cow = max(cows) if cows else None
+    cow_ratio = cow / used if cow is not None and used else None
+
+    saves, uptime = _num(info, "rdb_saves"), _num(info, "uptime_in_seconds")
+    avg_interval = uptime / saves if saves and saves >= 3 and uptime and uptime >= 1800 else None
+    bgsave_secs = _num(info, "rdb_last_bgsave_time_sec")
+    if bgsave_secs is not None and bgsave_secs < 0:
+        bgsave_secs = None                                      # -1 = never ran
+
+    return {
+        "label": nd.get("label", "?"),
+        "save_rules": rules, "rdb_enabled": bool(rules), "aof_enabled": aof_on,
+        "fork_ms": fork_ms, "fork_ms_per_gb": fork_per_gb, "total_forks": _num(info, "total_forks"),
+        "mem_basis": basis, "mem_capped": bool(maxmem), "total_system_memory": total,
+        "mem_pct_of_ram": mem_pct, "cow_bytes": cow, "cow_ratio": cow_ratio,
+        "rdb_saves": saves, "avg_snapshot_interval_s": avg_interval,
+        "min_save_interval_s": min((s for s, _ in rules), default=None),
+        "bgsave_secs": bgsave_secs,
+    }
+
+
+def analyse_persistence(all_node_data: list) -> list:
+    """
+    Recommendations about snapshots: fork stalls, failed snapshots / AOF writes, copy-on-write
+    memory headroom, snapshot frequency, AOF fsync stalls, replica full resyncs, THP.
+    Read-only (INFO + CONFIG GET). A missing field never raises and never produces a finding.
+    The same finding on several nodes is one recommendation naming every affected node.
+    """
+    hits = {}   # rule id -> {sev, title, why, nodes: {label: evidence}, mag}
+
+    def hit(rule, sev, title, why, label, evidence, mag=0.0):
+        h = hits.setdefault(rule, {"sev": sev, "title": title, "why": why, "nodes": {}, "mag": mag})
+        h["nodes"][label] = evidence
+        if (_SEV_RANK[sev], mag) > (_SEV_RANK[h["sev"]], h["mag"]):
+            h.update(sev=sev, title=title, mag=mag)
+
+    for nd in all_node_data:
+        s, info, cfg = persistence_summary(nd), nd.get("info", {}), nd.get("config", {})
+        label = s["label"]
+        persistence_on = s["rdb_enabled"] or s["aof_enabled"]
+
+        # P1 / P1b — failed RDB snapshot (Redis refuses writes while it is failing, if configured so)
+        status = info.get("rdb_last_bgsave_status")
+        if status not in (None, "ok"):
+            fails = _num(info, "rdb_saves_consecutive_failures")
+            ev = f"rdb_last_bgsave_status={status}" + (f", {fails:.0f} consecutive failure(s)" if fails else "")
+            if s["rdb_enabled"] and str(cfg.get("stop-writes-on-bgsave-error", "yes")).lower() != "no":
+                hit("p1", "CRITICAL", "RDB snapshot failing — writes are rejected (MISCONF)",
+                    "The last BGSAVE failed and stop-writes-on-bgsave-error is yes, so Redis refuses "
+                    "every write until a snapshot succeeds. Check free space and permissions on `dir`, "
+                    "and vm.overcommit_memory=1 on the host (fork can fail with ENOMEM).", label, ev)
+            else:
+                hit("p1b", "HIGH", "Last RDB snapshot failed",
+                    "The last BGSAVE failed, so the on-disk snapshot is stale. Check free space and "
+                    "permissions on `dir`, and vm.overcommit_memory=1 on the host.", label, ev)
+
+        # P2 / P2b — AOF failures
+        if s["aof_enabled"]:
+            if info.get("aof_last_write_status") not in (None, "ok"):
+                hit("p2", "CRITICAL", "AOF write failing — writes are rejected (MISCONF)",
+                    "Redis cannot write the append-only file (disk full / I/O error) and refuses "
+                    "writes until it can. Free disk space or fix the volume.", label,
+                    f"aof_last_write_status={info.get('aof_last_write_status')}")
+            if info.get("aof_last_bgrewrite_status") not in (None, "ok"):
+                hit("p2b", "HIGH", "Last AOF rewrite failed",
+                    "The background AOF rewrite failed; the AOF keeps growing and a restart will "
+                    "replay all of it. Check disk space, memory for the fork, and the Redis log.",
+                    label, f"aof_last_bgrewrite_status={info.get('aof_last_bgrewrite_status')}")
+
+        # P3 — fork() blocks the main thread
+        ms = s["fork_ms"]
+        if ms is not None and ms >= FORK_WARN_MS:
+            per_gb = s["fork_ms_per_gb"]
+            ev = f"{ms:.0f} ms" + (f" ({per_gb:.0f} ms/GB of RSS)" if per_gb else "")
+            hit("p3", "HIGH" if ms >= FORK_HIGH_MS else "MEDIUM",
+                f"Slow fork(): {ms:.0f} ms on {label}" + (f" ({per_gb:.0f} ms/GB)" if per_gb else ""),
+                "The main thread is blocked while Redis fork()s for every BGSAVE, AOF rewrite and "
+                "replica full sync — every client stalls that long. Cost grows with RSS and is much "
+                "higher on some virtualised hosts (compare ms/GB across nodes). Fixes: more, smaller "
+                "shards; fewer snapshots (none for a reconstructible cache); snapshot from a "
+                "replica; check THP / hypervisor (see the report's host checklist).",
+                label, ev, mag=ms)
+
+        # P4 — RAM headroom for copy-on-write
+        pct = s["mem_pct_of_ram"]
+        if persistence_on and pct is not None and pct >= MEM_HEADROOM_WARN_PCT:
+            what = "capped by maxmemory" if s["mem_capped"] else "in use"
+            hit("p4", "HIGH" if pct >= 80 else "MEDIUM",
+                f"Little RAM headroom for fork copy-on-write ({pct:.0f}% of RAM {what} on {label})",
+                "Every snapshot / AOF rewrite forks; while clients keep writing, pages are copied, so "
+                "peak memory can approach 2x the dataset. Past the RAM limit the OOM killer or swap "
+                "hits during a snapshot. Keep maxmemory around 50-60% of RAM when persistence is on "
+                "(or snapshot from a replica). total_system_memory is the host RAM Redis sees — in a "
+                "container the cgroup limit may be lower.",
+                label, f"{s['mem_basis'] / GIB:.1f} GB of {s['total_system_memory'] / GIB:.1f} GB ({pct:.0f}%)",
+                mag=pct)
+
+        # P5 — observed copy-on-write
+        ratio = s["cow_ratio"]
+        if ratio is not None and ratio >= COW_RATIO_WARN:
+            hit("p5", "MEDIUM", f"High copy-on-write during snapshots ({ratio * 100:.0f}% of dataset on {label})",
+                "A large share of memory was copied while the last snapshot / AOF rewrite ran because "
+                "clients kept writing (or THP is on). Shorten or space out snapshots, reduce writes "
+                "during them, check THP, and size RAM for the extra copy.",
+                label, f"{s['cow_bytes'] / GIB:.2f} GB copied = {ratio * 100:.0f}% of dataset", mag=ratio)
+
+        # P6 — snapshots too frequent
+        avg = s["avg_snapshot_interval_s"]
+        if avg is not None and avg < SNAPSHOT_MIN_INTERVAL_S:
+            hit("p6", "MEDIUM", f"Frequent RDB snapshots — one every ~{avg:.0f} s on {label}",
+                "A snapshot every few minutes means a fork, disk writes and copy-on-write almost "
+                "continuously. Loosen the `save` rules, or disable RDB on a cache whose data is "
+                "reconstructible.", label,
+                f"{s['rdb_saves']:.0f} snapshots in {_num(info, 'uptime_in_seconds') / 3600:.1f} h",
+                mag=1 / avg)
+
+        # P7 — snapshot takes longer than the shortest save interval
+        secs, shortest = s["bgsave_secs"], s["min_save_interval_s"]
+        if secs is not None and shortest and secs >= shortest:
+            hit("p7", "MEDIUM",
+                f"RDB snapshot takes longer than the shortest save interval ({secs:.0f} s vs {shortest} s on {label})",
+                "The next snapshot is due before the previous one finishes, so a child process "
+                "(fork, disk I/O, copy-on-write) is almost always running. Loosen the `save` rules or "
+                "speed up the disk.", label, f"last snapshot {secs:.0f} s, shortest save interval {shortest} s",
+                mag=secs / shortest)
+
+        # P8 — AOF fsync stalls
+        delayed = _num(info, "aof_delayed_fsync")
+        if s["aof_enabled"] and delayed:
+            hit("p8", "MEDIUM", f"AOF fsync delayed {delayed:.0f} time(s) on {label}",
+                "A background fsync was still running after ~2 s when Redis needed to write again: the "
+                "disk cannot keep up, typically while a snapshot or AOF rewrite saturates I/O, and the "
+                "main thread can block. Use a faster / dedicated disk, stagger rewrites, or set "
+                "no-appendfsync-on-rewrite yes (accepts losing up to ~30 s of writes if Redis crashes "
+                "during a rewrite).", label,
+                f"{delayed:.0f} delayed fsync(s) (appendfsync={cfg.get('appendfsync', '?')}, "
+                f"no-appendfsync-on-rewrite={cfg.get('no-appendfsync-on-rewrite', '?')})", mag=delayed)
+
+        # P9 — replicas forcing repeated full resyncs (each one forks a BGSAVE)
+        full, slaves = _num(info, "sync_full"), _num(info, "connected_slaves") or 0
+        if full is not None and full >= 3 and full - slaves >= 2:
+            hit("p9", "MEDIUM", f"Replicas forced full resyncs ({full:.0f} full syncs for {slaves:.0f} replica(s) on {label})",
+                "Every full resync makes the primary fork and produce an RDB. Repeated ones mean "
+                "replicas keep losing the stream: usually a too-small repl-backlog-size, network "
+                "flaps, or replica output-buffer limits. Size the backlog to cover write rate x the "
+                "longest expected disconnect.", label,
+                f"{full:.0f} full syncs, {slaves:.0f} replica(s) attached, "
+                f"repl-backlog-size={cfg.get('repl-backlog-size', '?')}", mag=full - slaves)
+
+        # P10 — THP safeguard disabled
+        if str(cfg.get("disable-thp", "")).lower() == "no":
+            hit("p10", "LOW", "disable-thp is off — Redis does not opt out of Transparent Huge Pages",
+                "With THP enabled on the host, copy-on-write copies 2 MB pages instead of 4 KB, which "
+                "causes large latency spikes and memory blow-ups during snapshots. Set disable-thp yes "
+                "(default) and/or `echo never > /sys/kernel/mm/transparent_hugepage/enabled`.",
+                label, "disable-thp=no")
+
+    recs = []
+    for h in sorted(hits.values(), key=lambda x: -_SEV_RANK[x["sev"]]):
+        affected = "; ".join(f"{lbl}: {ev}" for lbl, ev in h["nodes"].items())
+        recs.append({"severity": h["sev"], "title": h["title"], "detail": f"{h['why']} Affected — {affected}."})
+    return recs
+
+
+# ---------------------------------------------------------------------------
+# 7c. Redis version lifecycle (end of life)
+# ---------------------------------------------------------------------------
+
+# Redis Open Source "Supported versions" table:
+#   https://redis.io/docs/latest/operate/oss_and_stack/install/version-mgmt/
+# (major, minor) -> end-of-life date; None = not announced yet. A line that is NOT listed and is older than the
+# newest listed one counts as already unsupported; a line newer than the table is unknown (no finding).
+# Redis Software / Redis Cloud dates can differ. Refresh when the page changes (docs/specs/redis-version-support.md).
+REDIS_EOL_CHECKED = "2026-12-16"
+REDIS_EOL_SOURCE = "https://redis.io/docs/latest/operate/oss_and_stack/install/version-mgmt/"
+REDIS_EOL = {
+    (6, 2): date(2027, 4, 1),
+    (7, 2): date(2029, 12, 1),
+    (7, 4): date(2029, 12, 1),
+    (8, 0): date(2026, 12, 1),
+    (8, 2): date(2030, 9, 1),
+    (8, 4): date(2026, 8, 10),
+    (8, 6): date(2026, 11, 25),
+    (8, 8): date(2027, 1, 29),
+    (8, 10): None,
+    (8, 12): None,
+}
+
+
+def parse_redis_version(version):
+    """'6.2.20' -> (6, 2); None when it cannot be parsed."""
+    parts = str(version or "").split(".")
+    try:
+        return int(parts[0]), int(parts[1])
+    except (ValueError, IndexError):
+        return None
+
+
+def analyse_versions(all_node_data: list, today=None) -> list:
+    """Recommendations for Redis releases that are past, or within EOL_WARN_DAYS of, end of life."""
+    today = today or datetime.now(timezone.utc).date()
+    newest = max(REDIS_EOL)
+    nodes_by_line = {}
+    for nd in all_node_data:
+        line = parse_redis_version(nd.get("info", {}).get("redis_version"))
+        if line:
+            nodes_by_line.setdefault(line, []).append(nd.get("label", "?"))
+
+    recs = []
+    for line, labels in sorted(nodes_by_line.items()):
+        name = f"{line[0]}.{line[1]}"
+        if line in REDIS_EOL:
+            eol = REDIS_EOL[line]
+            if eol is None:
+                continue                                    # end of life not announced
+            days = (eol - today).days
+            if days <= 0:
+                sev, title = "HIGH", f"Redis {name} is past end of life (since {eol.isoformat()})"
+            elif days <= EOL_WARN_DAYS:
+                sev, title = "MEDIUM", f"Redis {name} reaches end of life on {eol.isoformat()} ({days} days)"
+            else:
+                continue
+        elif line < newest:
+            sev, title = "HIGH", f"Redis {name} is no longer supported"
+        else:
+            continue                                        # newer than the lifecycle table: unknown
+        recs.append({
+            "severity": sev, "title": title,
+            "detail": "A release past end of life gets no security fixes or bug fixes: plan an upgrade to a "
+                      "supported release. Lifecycle source: Redis Open Source supported-versions table "
+                      f"({REDIS_EOL_SOURCE}), checked {REDIS_EOL_CHECKED} — Redis Software / Cloud dates can "
+                      f"differ. Affected — {', '.join(labels)}.",
+        })
+    return recs
+
+
+# ---------------------------------------------------------------------------
 # 8. HTML report
 # ---------------------------------------------------------------------------
 
@@ -1195,12 +1552,34 @@ def section_latency(all_node_data: list) -> str:
         f"<td>{h(e['latest_ms'])} ms</td><td>{h(e['max_ms'])} ms</td></tr>"
         for e in all_entries
     )
+
+    # Redis's own diagnosis (LATENCY DOCTOR), verbatim per node.
+    doctor = ""
+    denied, unavailable = [], []
+    for nd in all_node_data:
+        d = nd.get("latency_doctor") or {}
+        if d.get("text"):
+            doctor += (f"<details><summary>LATENCY DOCTOR — <code>{h(nd['label'])}</code></summary>"
+                       f"<pre style=\"white-space:pre-wrap\">{h(d['text'])}</pre></details>")
+        elif d.get("error") == "no-permission":
+            denied.append(nd["label"])
+        elif d.get("error") == "unavailable":
+            unavailable.append(nd["label"])
+    if denied:
+        doctor += ("<p><strong>LATENCY DOCTOR not permitted</strong> for the audit user on "
+                   f"{h(', '.join(denied))}. Grant it on each node: "
+                   f"<code>ACL SETUSER {h(USERNAME or 'AUDIT_USER')} +LATENCY|DOCTOR</code> "
+                   "(or re-run <code>./create_audit_user.sh</code>).</p>")
+    if unavailable:
+        doctor += f"<p>LATENCY DOCTOR is unavailable on {h(', '.join(unavailable))}.</p>"
+
     return f"""
     <h2>Latency</h2>
     <table>
         <tr><th>Node</th><th>Event</th><th>Latest spike</th><th>Max recorded</th></tr>
         {rows}
-    </table>"""
+    </table>
+    {doctor}"""
 
 
 def section_connections(conn_analysis: dict) -> str:
@@ -1414,6 +1793,126 @@ def section_security(security: dict) -> str:
     return f"<h2>Security Audit</h2>{findings_table}{acl_table}{acl_log_section}"
 
 
+def _utc(ts) -> str:
+    try:
+        return datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "—"
+
+
+def section_persistence(all_node_data: list) -> str:
+    if not all_node_data:
+        return ""
+
+    def mark(text, level=None):
+        return f'<span class="{level}">{text}</span>' if level else text
+
+    def status(value):
+        if value is None:
+            return "—"
+        return mark(h(value), "ok" if value == "ok" else "crit")
+
+    rdb_rows = aof_rows = hist_rows = ""
+    monitor_off = []
+    for nd in all_node_data:
+        s, info, cfg = persistence_summary(nd), nd.get("info", {}), nd.get("config", {})
+        label = f"<code>{h(s['label'])}</code>"
+
+        ms, per_gb, forks = s["fork_ms"], s["fork_ms_per_gb"], s["total_forks"]
+        if ms is None:
+            fork_cell = "—"
+        else:
+            level = "crit" if ms >= FORK_HIGH_MS else "warn" if ms >= FORK_WARN_MS else None
+            fork_cell = mark(f"{ms:.1f} ms" + (f" ({per_gb:.0f} ms/GB)" if per_gb else ""), level)
+            if forks is not None:
+                fork_cell += f"<br><small>{forks:.0f} fork(s) since start</small>"
+
+        if s["cow_bytes"] is None:
+            cow_cell = "—"
+        else:
+            ratio = s["cow_ratio"]
+            cow_cell = mark(h(fmt_bytes(int(s["cow_bytes"]))) + (f" ({ratio * 100:.0f}%)" if ratio is not None else ""),
+                            "warn" if ratio is not None and ratio >= COW_RATIO_WARN else None)
+
+        secs = s["bgsave_secs"]
+        last_ok = info.get("rdb_last_save_time")
+        bgsave_cell = (f"{status(info.get('rdb_last_bgsave_status'))} · "
+                       f"{f'{secs:.0f} s' if secs is not None else '—'}"
+                       f"<br><small>last OK save: {h(_utc(last_ok)) if last_ok else '—'}</small>")
+
+        saves, avg = s["rdb_saves"], s["avg_snapshot_interval_s"]
+        saves_cell = "—" if saves is None else f"{saves:.0f}" + (f" (~{avg:.0f} s apart)" if avg else "")
+
+        full, backlog = _num(info, "sync_full"), _int_cfg(cfg, "repl-backlog-size")
+        sync_cell = "—" if full is None else f"{full:.0f}"
+        if backlog is not None:
+            sync_cell += f"<br><small>backlog {h(fmt_bytes(backlog))}, diskless={h(cfg.get('repl-diskless-sync', '?'))}</small>"
+
+        rdb_rows += (f"<tr><td>{label}</td>"
+                     f"<td>{'<code>' + h(cfg.get('save')) + '</code>' if s['rdb_enabled'] else 'off'}</td>"
+                     f"<td>{bgsave_cell}</td><td>{fork_cell}</td><td>{cow_cell}</td>"
+                     f"<td>{saves_cell}</td><td>{sync_cell}</td></tr>")
+
+        delayed = _num(info, "aof_delayed_fsync")
+        if s["aof_enabled"]:
+            aof_rows += (f"<tr><td>{label}</td><td>{mark('on', 'ok')}</td>"
+                         f"<td>{h(cfg.get('appendfsync', '—'))}</td>"
+                         f"<td>{h(cfg.get('no-appendfsync-on-rewrite', '—'))}</td>"
+                         f"<td>{status(info.get('aof_last_write_status'))}</td>"
+                         f"<td>{status(info.get('aof_last_bgrewrite_status'))}</td>"
+                         f"<td>{'—' if delayed is None else mark(f'{delayed:.0f}', 'warn' if delayed else None)}</td></tr>")
+        else:
+            aof_rows += f"<tr><td>{label}</td><td>off</td><td colspan='5'>—</td></tr>"
+
+        for event, entries in (nd.get("latency_history") or {}).items():
+            for ts, lat in entries:
+                hist_rows += (f"<tr><td>{label}</td><td>{h(event)}</td>"
+                              f"<td>{h(_utc(ts))}</td><td>{h(lat)} ms</td></tr>")
+        if str(cfg.get("latency-monitor-threshold", "0")) in ("0", "", "N/A"):
+            monitor_off.append(s["label"])
+
+    if hist_rows:
+        history = ("<h3>Fork / AOF latency events <small>(LATENCY HISTORY, most recent per event)</small></h3>"
+                   "<table><tr><th>Node</th><th>Event</th><th>Time</th><th>Latency</th></tr>"
+                   f"{hist_rows}</table>")
+        if any((nd.get("latency_doctor") or {}).get("text") for nd in all_node_data):
+            history += ("<p><small>Redis's own diagnosis of these events (LATENCY DOCTOR, incl. its fork-rate "
+                        "verdict) is in the Latency section above.</small></p>")
+    elif monitor_off:
+        history = ("<p><strong>Latency monitor is off</strong> on "
+                   f"{h(', '.join(monitor_off))}: fork / AOF stalls are not being recorded. Enable it "
+                   "before the next incident: <code>CONFIG SET latency-monitor-threshold 100</code>.</p>")
+    else:
+        history = "<p>No fork / AOF latency event above the monitor threshold.</p>"
+
+    return f"""
+    <h2>Persistence &amp; Snapshots</h2>
+    <p>Snapshots (<code>BGSAVE</code>, AOF rewrite, replica full sync) <code>fork()</code> the process: the main
+    thread stalls during the fork, memory can grow towards 2&times; under copy-on-write, and a failing
+    snapshot can make Redis refuse writes. From <code>INFO</code> and <code>CONFIG GET</code> (read-only).</p>
+    <h3>RDB snapshots &amp; fork</h3>
+    <table>
+        <tr><th>Node</th><th>save rules</th><th>Last BGSAVE</th><th>Last fork</th><th>Copy-on-write</th>
+            <th>Snapshots since start</th><th>Full syncs served</th></tr>
+        {rdb_rows}
+    </table>
+    <h3>AOF &amp; fsync</h3>
+    <table>
+        <tr><th>Node</th><th>AOF</th><th>appendfsync</th><th>no-appendfsync-on-rewrite</th>
+            <th>Last write</th><th>Last rewrite</th><th>Delayed fsyncs</th></tr>
+        {aof_rows}
+    </table>
+    {history}
+    <h3>Host checks <small>(not visible to Redis — verify on each server)</small></h3>
+    <ul>
+        <li><code>vm.overcommit_memory = 1</code> — otherwise <code>fork()</code> can fail under memory pressure and every BGSAVE ends in <code>err</code>.</li>
+        <li>Transparent Huge Pages off: <code>cat /sys/kernel/mm/transparent_hugepage/enabled</code> should show <code>[never]</code>.</li>
+        <li>No swap (or <code>vm.swappiness=1</code>): pages swapped out during a fork / copy-on-write turn into huge stalls.</li>
+        <li>Fast, dedicated disk for <code>dir</code>; watch <code>iostat</code> during a snapshot (RDB and AOF share its bandwidth).</li>
+        <li>Fork cost varies a lot with the hypervisor — compare the <em>ms/GB</em> column across nodes and environments.</li>
+    </ul>"""
+
+
 def section_hotkeys(all_node_data: list) -> str:
     nodes_with = [nd for nd in all_node_data if nd.get("hotkeys")]
     if not nodes_with:
@@ -1469,6 +1968,7 @@ def build_html_report(all_node_data, conn_analysis, keyspace, stats, security, r
   {section_config(all_node_data)}
   {section_memory(all_node_data)}
   {section_latency(all_node_data)}
+  {section_persistence(all_node_data)}
   {section_connections(conn_analysis)}
   {section_slowlog(all_node_data)}
   {section_keyspace(keyspace, all_node_data)}
@@ -1558,15 +2058,18 @@ def main():
     for i, (node, r) in enumerate(zip(primaries, node_conns), 1):
         label = f"{node.host}:{node.port}"
         print(f"[{i}/{len(primaries)}] Collecting data from {label}...")
+        latency = collect_latency(r)
         all_node_data.append({
-            "label":         label,
-            "info":          collect_info(r),
-            "config":        collect_config(r),
-            "slowlog":       collect_slowlog(r),
-            "client_list":   collect_client_list(r),
-            "memory_doctor": collect_memory_doctor(r),
-            "latency":       collect_latency(r),
-            "acl_data":      collect_acl_data(r),
+            "label":           label,
+            "info":            collect_info(r),
+            "config":          collect_config(r),
+            "slowlog":         collect_slowlog(r),
+            "client_list":     collect_client_list(r),
+            "memory_doctor":   collect_memory_doctor(r),
+            "latency":         latency,
+            "latency_history": collect_latency_history(r, latency),
+            "latency_doctor":  collect_latency_doctor(r, latency),
+            "acl_data":        collect_acl_data(r),
         })
 
     if args.hotkeys is not None:
@@ -1595,6 +2098,8 @@ def main():
     print(f"  Security findings: {len(security['findings'])}")
 
     recs     = generate_recommendations(all_node_data, conn_analysis, keyspace, security, stats)
+    recs    += analyse_versions(all_node_data)
+    recs    += analyse_persistence(all_node_data)
     recs    += analyse_hotkeys(all_node_data)
     duration = time.time() - t_start
 
