@@ -116,7 +116,11 @@ echo ""
 
 # ── 5. Seed data (as the write-capable default user, NOT audit_ro) ────────────
 echo "[5/6] Seeding test data..."
-env "${DOCKER_ENV[@]}" REDIS_USERNAME= REDIS_PASSWORD= "$PY" seed/seed.py
+# Default mode also leaves the cluster in an incident state for the report: a latency spike on node 3
+# (LATENCY DOCTOR has something to say) and a failed BGSAVE on node 2 (writes rejected).
+SEED_INCIDENTS=0
+if [ "$MODE" = "default" ]; then SEED_INCIDENTS=1; fi
+env "${DOCKER_ENV[@]}" REDIS_USERNAME= REDIS_PASSWORD= SEED_DEMO_INCIDENTS="$SEED_INCIDENTS" "$PY" seed/seed.py
 echo ""
 
 # ── 6. Audit ──────────────────────────────────────────────────────────────────

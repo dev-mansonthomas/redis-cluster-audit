@@ -10,11 +10,17 @@ What it creates:
   - Normal-size cache keys that look like session/entity data
   - Triggers slow log entries by temporarily lowering the threshold and
     running expensive commands (HGETALL on a big hash, SMEMBERS on a big set)
+  - With SEED_DEMO_INCIDENTS=1 (set by local-test/run.sh in its default mode): records a latency
+    spike on the last node (so LATENCY DOCTOR has something to analyse) and leaves node 2 with a
+    failed BGSAVE, so Redis refuses writes on it — a classic snapshot outage. The failed snapshot is
+    the LAST step: later writes to that node are rejected, so re-run local-test/run.sh (it recreates
+    the cluster) rather than re-seeding in place.
 """
 
 import contextlib
 import os
 import sys
+import time
 
 import redis
 from dotenv import load_dotenv
@@ -183,6 +189,43 @@ def trigger_hot_key(rc, node_connections):
     print("  Hot-key entries created.")
 
 
+def trigger_latency_event(node_connections):
+    """
+    Demo: switch the latency monitor on for the last node and block it briefly, so LATENCY LATEST has
+    an event and the report's Latency section can show LATENCY DOCTOR's analysis. DEBUG is disabled by
+    default from Redis 7, so on those servers no spike is produced (best effort).
+    """
+    print("  Recording a latency spike on one node (demo)...")
+    r = node_connections[-1]
+    r.config_set("latency-monitor-threshold", 50)
+    with contextlib.suppress(redis.exceptions.RedisError):
+        r.execute_command("DEBUG", "SLEEP", "0.12")
+
+
+def trigger_failed_snapshot(node_connections):
+    """
+    Demo of a failing snapshot: give the second node save rules, point its `dir` at a place Redis
+    cannot write a snapshot into, run BGSAVE (it fails), then restore `dir`. The error status stays
+    until the next successful save, and with stop-writes-on-bgsave-error=yes (default) the node
+    rejects writes meanwhile — exactly what the audit's Persistence section must flag.
+    """
+    print("  Triggering a failed BGSAVE on one node (demo)...")
+    r = node_connections[1] if len(node_connections) > 1 else node_connections[0]
+    original_dir = r.config_get("dir")["dir"]
+    r.config_set("save", "900 1")
+    try:
+        r.config_set("dir", "/proc")
+        with contextlib.suppress(redis.exceptions.RedisError):
+            r.bgsave()
+        for _ in range(100):                     # wait for the child to fail (<= ~10 s)
+            if r.info("persistence").get("rdb_last_bgsave_status") != "ok":
+                break
+            time.sleep(0.1)
+    finally:
+        r.config_set("dir", original_dir)
+    print(f"  rdb_last_bgsave_status={r.info('persistence').get('rdb_last_bgsave_status')}")
+
+
 def main():
     print("Connecting to local Redis cluster...")
     try:
@@ -204,6 +247,9 @@ def main():
     generate_hits_and_misses(rc)
     trigger_slow_logs(node_conns)
     trigger_hot_key(rc, node_conns)
+    if os.getenv("SEED_DEMO_INCIDENTS") == "1":
+        trigger_latency_event(node_conns)
+        trigger_failed_snapshot(node_conns)     # must stay last: that node now rejects writes
 
     # Show a quick summary
     total_keys = sum(r.dbsize() for r in node_conns)
