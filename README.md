@@ -17,7 +17,8 @@ Read-only by design: it requires a read-only user, and the only write it attempt
 | **Performance Stats** | Hit ratio, evictions, bandwidth, commands processed |
 | **Configuration** | timeout, maxclients, maxmemory, slowlog, TLS, AOF/RDB |
 | **Memory** | Used/peak, limit, fragmentation ratio, MEMORY DOCTOR |
-| **Latency** | Spikes per event type (LATENCY LATEST) |
+| **Latency** | Spikes per event type (LATENCY LATEST) and Redis's own diagnosis of them (LATENCY DOCTOR) |
+| **Persistence & Snapshots** | Why snapshots stall Redis: fork() duration (ms and ms/GB), failed BGSAVE / AOF (writes rejected), copy-on-write and RAM headroom, snapshot frequency, AOF fsync stalls, replica full resyncs, THP, plus fork/AOF latency history and a host checklist |
 | **Connection Analysis** | Connections per source IP, idle distribution, last command |
 | **Slow Log** | Top slow commands across all shards |
 | **Key Space** | Key count, TTL distribution, type distribution, keys expiring soon |
@@ -25,7 +26,7 @@ Read-only by design: it requires a read-only user, and the only write it attempt
 | **Security Audit** | ACL users (over-privileged, nopass), network exposure, TLS, ACL LOG |
 | **Hot Keys** *(opt-in `--hotkeys`)* | Per-key CPU / network share via `HOTKEYS` tracking (Redis ≥ 8.6) |
 
-Recommendations now also cover: `noeviction` on a capped cache, an app connecting as the `default` user, connection concentration on one IP, monolithic-String data models, high fragmentation, latency-monitor/spikes, AOF+RDB both enabled, and hot keys.
+Recommendations now also cover: `noeviction` on a capped cache, an app connecting as the `default` user, connection concentration on one IP, monolithic-String data models, high fragmentation, latency-monitor/spikes, AOF+RDB both enabled, hot keys, and Redis releases that are past (or close to) end of life.
 
 ---
 
@@ -38,6 +39,16 @@ Recommendations now also cover: `noeviction` on a capped cache, an app connectin
 | Python | 3.10+ |
 | Docker Desktop | 4.x (local test fixture only) |
 | redis-cli | 6.x (cluster init + `create_audit_user.sh`) |
+
+**Audited Redis server versions**
+
+| Version | Status |
+|---|---|
+| **6.2 and later** | Supported. Tested on 6.2.20 (Docker fixture) and 8.x. |
+| 6.0 | Best effort: ACLs exist, so the read-only user works, but it is not tested. |
+| Before 6.0 | Cannot be audited: there are no ACLs, hence no read-only user, and the audit stops at its write check. |
+
+On 6.2 a few signals do not exist (for example `rdb_saves`, so the "snapshots too frequent" check is skipped); every check degrades silently when a field is missing. The audit also flags a Redis release that is past, or close to, its end of life (see `EOL_WARN_DAYS`; the dates come from the [Redis Open Source supported-versions table](https://redis.io/docs/latest/operate/oss_and_stack/install/version-mgmt/) and are embedded in `audit.py`).
 
 ---
 
@@ -93,6 +104,8 @@ To do it by hand instead, run this command and apply the printed `ACL SETUSER �
 python audit.py --print-acl audit_ro          # prompts for the password (hidden, asked twice)
 printf '%s' "$PW" | python audit.py --print-acl audit_ro   # or pipe it on stdin
 ```
+
+> **Upgrading an existing audit user?** The grant list now includes `+LATENCY|DOCTOR` (Redis's own latency diagnosis, shown in the *Latency* section). A user created before this change still works: the report notes the missing grant instead of failing. Add it on each node with `ACL SETUSER audit_ro +LATENCY|DOCTOR`, or re-run `./create_audit_user.sh`.
 
 The printed line carries the password's SHA-256 (`on #<hash>`), never the plaintext. The password is never a command-line argument, so it stays out of your shell history and out of `ps`. The old form `--print-acl USER PASSWORD` is refused with exit code 2. Treat the hash as sensitive anyway: an unsalted SHA-256 of a weak password can be brute-forced.
 
@@ -160,6 +173,10 @@ redis-cluster-audit/
 | `SCAN_MEMORY_SAMPLES` | 5 | `MEMORY USAGE` sampling depth (0 = exact O(N) walk — avoid on prod) |
 | `SLOWLOG_MAX_ENTRIES` | 25 | Slow log entries fetched per node |
 | `CONN_PER_IP_WARN` | 200 | Warn when one source IP holds more than this many connections |
+| `FORK_WARN_MS` / `FORK_HIGH_MS` | 100 / 500 | `fork()` time (ms) from which a snapshot stall is flagged MEDIUM / HIGH |
+| `MEM_HEADROOM_WARN_PCT` | 60 | Warn when `maxmemory` (or used memory) exceeds this % of RAM while persistence is on — no room for copy-on-write |
+| `SNAPSHOT_MIN_INTERVAL_S` | 300 | Warn when RDB snapshots average more often than this (seconds) |
+| `EOL_WARN_DAYS` | 180 | Warn when a Redis release reaches its end of life within this many days (past end of life is always HIGH) |
 | `REDIS_DOCKER_REMAP` | false | Enable only for the local Docker fixture on Mac |
 
 ---
